@@ -1,0 +1,1017 @@
+import { useEffect, useRef, useState, useCallback } from "react";
+import mapboxgl from "mapbox-gl";
+import "mapbox-gl/dist/mapbox-gl.css";
+import { supabase } from "./lib/supabase";
+
+mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_TOKEN;
+const TOKEN = import.meta.env.VITE_MAPBOX_TOKEN;
+
+const HAZARD_TYPES = [
+  { value: "rocky_sidewalk", label: "Rocky Sidewalk", icon: "🪨" },
+  { value: "construction_blockage", label: "Construction Blockage", icon: "🚧" },
+  { value: "blocked_ramp", label: "Blocked Ramp", icon: "⛔" },
+  { value: "overgrown_tree", label: "Overgrown Tree", icon: "🌳" },
+  { value: "other", label: "Other", icon: "⚠️" },
+];
+
+const HAZARD_COLORS = {
+  rocky_sidewalk: "#ef4444",
+  construction_blockage: "#f59e0b",
+  blocked_ramp: "#8b5cf6",
+  overgrown_tree: "#22c55e",
+  other: "#6b7280",
+};
+
+// ── Relative time formatter ──
+
+function relativeTime(dateStr) {
+  const now = Date.now();
+  const then = new Date(dateStr).getTime();
+  const diffSec = Math.round((now - then) / 1000);
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} minute${diffMin === 1 ? "" : "s"} ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} hour${diffHr === 1 ? "" : "s"} ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay === 1) return "yesterday";
+  if (diffDay < 30) return `${diffDay} days ago`;
+  const diffMo = Math.round(diffDay / 30);
+  if (diffMo < 12) return `${diffMo} month${diffMo === 1 ? "" : "s"} ago`;
+  const diffYr = Math.round(diffMo / 12);
+  return `${diffYr} year${diffYr === 1 ? "" : "s"} ago`;
+}
+
+// ── Overpass helpers ──
+
+const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
+const BBOX_MOVE_THRESHOLD = 0.01;
+
+function buildOverpassQuery(bounds) {
+  const { _sw, _ne } = bounds;
+  const bbox = `${_sw.lat},${_sw.lng},${_ne.lat},${_ne.lng}`;
+  return `[out:json][timeout:15];(node["wheelchair"="yes"](${bbox});node["wheelchair"="limited"](${bbox}););out body;`;
+}
+
+async function fetchAccessibilityNodes(bounds) {
+  const query = buildOverpassQuery(bounds);
+  const res = await fetch(OVERPASS_URL, {
+    method: "POST",
+    body: `data=${encodeURIComponent(query)}`,
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  });
+  if (!res.ok) return [];
+  const json = await res.json();
+  return json.elements || [];
+}
+
+function bboxMovedEnough(prev, curr) {
+  if (!prev) return true;
+  return (
+    Math.abs(prev._sw.lat - curr._sw.lat) > BBOX_MOVE_THRESHOLD ||
+    Math.abs(prev._sw.lng - curr._sw.lng) > BBOX_MOVE_THRESHOLD ||
+    Math.abs(prev._ne.lat - curr._ne.lat) > BBOX_MOVE_THRESHOLD ||
+    Math.abs(prev._ne.lng - curr._ne.lng) > BBOX_MOVE_THRESHOLD
+  );
+}
+
+// ── Directions & geocoding helpers ──
+
+async function geocode(query) {
+  const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(query)}.json?access_token=${TOKEN}&limit=5`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+  const json = await res.json();
+  return json.features || [];
+}
+
+async function fetchDirections(origin, destination, alternatives = true) {
+  const coords = `${origin[0]},${origin[1]};${destination[0]},${destination[1]}`;
+  const url = `https://api.mapbox.com/directions/v5/mapbox/walking/${coords}?geometries=geojson&alternatives=${alternatives}&overview=full&steps=true&access_token=${TOKEN}`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+  const json = await res.json();
+  return json.routes || [];
+}
+
+// ── Geo math ──
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function routePassesNearHazard(routeCoords, hazards, thresholdMeters = 50) {
+  for (const hazard of hazards) {
+    for (const [lng, lat] of routeCoords) {
+      if (haversineMeters(lat, lng, hazard.lat, hazard.lng) <= thresholdMeters) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ── Photo upload helper ──
+
+async function uploadHazardPhoto(file) {
+  const ext = file.name.split(".").pop();
+  const path = `${crypto.randomUUID()}.${ext}`;
+  const { error } = await supabase.storage
+    .from("hazard-photos")
+    .upload(path, file, { contentType: file.type });
+  if (error) {
+    console.error("Photo upload error:", error);
+    return null;
+  }
+  const { data } = supabase.storage.from("hazard-photos").getPublicUrl(path);
+  return data.publicUrl;
+}
+
+// ── Marker factories ──
+
+function createAccessibilityMarkerEl(wheelchair) {
+  const el = document.createElement("div");
+  el.style.width = "20px";
+  el.style.height = "20px";
+  el.style.borderRadius = "50%";
+  el.style.border = "2px solid white";
+  el.style.backgroundColor = wheelchair === "yes" ? "#0ea5e9" : "#facc15";
+  el.style.boxShadow = "0 1px 4px rgba(0,0,0,0.25)";
+  el.style.cursor = "pointer";
+  return el;
+}
+
+function createHazardMarkerEl(hazardType) {
+  const el = document.createElement("div");
+  el.className = "hazard-marker";
+  el.style.width = "28px";
+  el.style.height = "28px";
+  el.style.borderRadius = "50%";
+  el.style.border = "3px solid white";
+  el.style.backgroundColor = HAZARD_COLORS[hazardType] || "#6b7280";
+  el.style.boxShadow = "0 2px 6px rgba(0,0,0,0.3)";
+  el.style.cursor = "pointer";
+  return el;
+}
+
+function createWaypointMarkerEl(label) {
+  const el = document.createElement("div");
+  el.style.width = "32px";
+  el.style.height = "32px";
+  el.style.borderRadius = "50%";
+  el.style.border = "3px solid white";
+  el.style.backgroundColor = label === "A" ? "#16a34a" : "#dc2626";
+  el.style.boxShadow = "0 2px 8px rgba(0,0,0,0.35)";
+  el.style.display = "flex";
+  el.style.alignItems = "center";
+  el.style.justifyContent = "center";
+  el.style.color = "white";
+  el.style.fontWeight = "700";
+  el.style.fontSize = "14px";
+  el.style.fontFamily = "system-ui, sans-serif";
+  el.textContent = label;
+  return el;
+}
+
+// ── Search input with suggestions ──
+
+function SearchInput({ placeholder, value, onChange, onSelect, onClickSet, clickActive }) {
+  const [suggestions, setSuggestions] = useState([]);
+  const [open, setOpen] = useState(false);
+  const debounceRef = useRef(null);
+
+  function handleChange(e) {
+    const v = e.target.value;
+    onChange(v);
+    clearTimeout(debounceRef.current);
+    if (v.length < 3) {
+      setSuggestions([]);
+      setOpen(false);
+      return;
+    }
+    debounceRef.current = setTimeout(async () => {
+      const results = await geocode(v);
+      setSuggestions(results);
+      setOpen(results.length > 0);
+    }, 350);
+  }
+
+  function pick(feature) {
+    onChange(feature.place_name);
+    onSelect(feature.center);
+    setSuggestions([]);
+    setOpen(false);
+  }
+
+  return (
+    <div className="relative">
+      <div className="flex gap-1">
+        <input
+          type="text"
+          value={value}
+          onChange={handleChange}
+          onFocus={() => suggestions.length && setOpen(true)}
+          onBlur={() => setTimeout(() => setOpen(false), 200)}
+          placeholder={placeholder}
+          className="min-w-0 flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+        />
+        {onClickSet && (
+          <button
+            type="button"
+            onClick={onClickSet}
+            title="Click on map to set"
+            className={`shrink-0 rounded-lg border px-2 py-2 text-xs font-medium transition ${
+              clickActive
+                ? "border-blue-600 bg-blue-600 text-white"
+                : "border-gray-300 bg-white text-gray-600 hover:bg-gray-50"
+            }`}
+          >
+            📍
+          </button>
+        )}
+      </div>
+      {open && (
+        <ul className="absolute left-0 right-0 top-full z-50 mt-1 max-h-48 overflow-y-auto rounded-lg border border-gray-200 bg-white shadow-lg">
+          {suggestions.map((f) => (
+            <li key={f.id}>
+              <button
+                type="button"
+                onMouseDown={() => pick(f)}
+                className="w-full px-3 py-2 text-left text-sm text-gray-700 hover:bg-blue-50"
+              >
+                {f.place_name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ── Global location search bar ──
+
+function LocationSearchBar({ onFlyTo }) {
+  const [query, setQuery] = useState("");
+  const [suggestions, setSuggestions] = useState([]);
+  const [open, setOpen] = useState(false);
+  const debounceRef = useRef(null);
+
+  function handleChange(e) {
+    const v = e.target.value;
+    setQuery(v);
+    clearTimeout(debounceRef.current);
+    if (v.length < 3) {
+      setSuggestions([]);
+      setOpen(false);
+      return;
+    }
+    debounceRef.current = setTimeout(async () => {
+      const results = await geocode(v);
+      setSuggestions(results);
+      setOpen(results.length > 0);
+    }, 350);
+  }
+
+  function pick(feature) {
+    setQuery(feature.place_name);
+    onFlyTo(feature.center, feature.bbox);
+    setSuggestions([]);
+    setOpen(false);
+  }
+
+  return (
+    <div className="fixed left-1/2 top-4 z-30 w-96 max-w-[calc(100%-2rem)] -translate-x-1/2">
+      <div className="relative">
+        <input
+          type="text"
+          value={query}
+          onChange={handleChange}
+          onFocus={() => suggestions.length && setOpen(true)}
+          onBlur={() => setTimeout(() => setOpen(false), 200)}
+          placeholder="Search a location..."
+          className="w-full rounded-full border border-gray-200 bg-white px-5 py-2.5 text-sm text-gray-900 shadow-lg placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+        />
+        {open && (
+          <ul className="absolute left-0 right-0 top-full z-50 mt-1 max-h-56 overflow-y-auto rounded-xl border border-gray-200 bg-white shadow-lg">
+            {suggestions.map((f) => (
+              <li key={f.id}>
+                <button
+                  type="button"
+                  onMouseDown={() => pick(f)}
+                  className="w-full px-4 py-2.5 text-left text-sm text-gray-700 hover:bg-blue-50"
+                >
+                  {f.place_name}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Report modal ──
+
+function ReportModal({ lngLat, onClose, onSubmit }) {
+  const [hazardType, setHazardType] = useState("");
+  const [description, setDescription] = useState("");
+  const [otherLabel, setOtherLabel] = useState("");
+  const [photoFile, setPhotoFile] = useState(null);
+  const [photoPreview, setPhotoPreview] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  function handlePhotoChange(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPhotoFile(file);
+    const reader = new FileReader();
+    reader.onload = (ev) => setPhotoPreview(ev.target.result);
+    reader.readAsDataURL(file);
+  }
+
+  function clearPhoto() {
+    setPhotoFile(null);
+    setPhotoPreview(null);
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    if (!hazardType) return;
+    if (hazardType === "other" && !otherLabel.trim()) return;
+    setSubmitting(true);
+
+    let photoUrl = null;
+    if (photoFile) {
+      photoUrl = await uploadHazardPhoto(photoFile);
+    }
+
+    const desc =
+      hazardType === "other"
+        ? [otherLabel.trim(), description].filter(Boolean).join(" — ")
+        : description;
+
+    await onSubmit({ hazardType, description: desc, lngLat, photoUrl });
+    setSubmitting(false);
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-6 shadow-xl"
+      >
+        <h2 className="mb-1 text-xl font-bold text-gray-900">
+          Report a Hazard
+        </h2>
+        <p className="mb-4 text-sm text-gray-500">
+          Tap location: {lngLat.lat.toFixed(5)}, {lngLat.lng.toFixed(5)}
+        </p>
+
+        <fieldset className="mb-4">
+          <legend className="mb-2 text-sm font-medium text-gray-700">
+            Hazard type
+          </legend>
+          <div className="grid grid-cols-2 gap-2">
+            {HAZARD_TYPES.map((h) => (
+              <button
+                key={h.value}
+                type="button"
+                onClick={() => setHazardType(h.value)}
+                className={`flex items-center gap-2 rounded-lg border-2 px-3 py-2 text-left text-sm font-medium transition ${
+                  hazardType === h.value
+                    ? "border-blue-600 bg-blue-50 text-blue-700"
+                    : "border-gray-200 bg-white text-gray-700 hover:border-gray-300"
+                }`}
+              >
+                <span className="text-lg">{h.icon}</span>
+                {h.label}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+
+        {hazardType === "other" && (
+          <label className="mb-4 block">
+            <span className="mb-1 block text-sm font-medium text-gray-700">
+              What kind of hazard? <span className="text-red-500">*</span>
+            </span>
+            <input
+              type="text"
+              value={otherLabel}
+              onChange={(e) => setOtherLabel(e.target.value)}
+              placeholder="e.g. Broken traffic signal, flooding..."
+              className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+          </label>
+        )}
+
+        {/* Photo upload */}
+        <div className="mb-4">
+          <span className="mb-1 block text-sm font-medium text-gray-700">
+            Photo (optional)
+          </span>
+          {photoPreview ? (
+            <div className="relative inline-block">
+              <img
+                src={photoPreview}
+                alt="Preview"
+                className="h-28 w-auto rounded-lg border border-gray-200 object-cover"
+              />
+              <button
+                type="button"
+                onClick={clearPhoto}
+                className="absolute -right-2 -top-2 flex h-6 w-6 items-center justify-center rounded-full bg-red-500 text-xs text-white shadow hover:bg-red-600"
+              >
+                &#10005;
+              </button>
+            </div>
+          ) : (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-gray-300 px-4 py-3 text-sm text-gray-500 hover:border-gray-400 hover:text-gray-600">
+              <span>📷</span> Add a photo
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/heic"
+                onChange={handlePhotoChange}
+                className="hidden"
+              />
+            </label>
+          )}
+        </div>
+
+        <label className="mb-4 block">
+          <span className="mb-1 block text-sm font-medium text-gray-700">
+            Comments (optional)
+          </span>
+          <textarea
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            rows={3}
+            placeholder="Any extra details about the hazard..."
+            className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+          />
+        </label>
+
+        <div className="flex gap-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!hazardType || (hazardType === "other" && !otherLabel.trim()) || submitting}
+            className="flex-1 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {submitting ? "Submitting..." : "Submit Report"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// ── Main app ──
+
+export default function App() {
+  const mapContainer = useRef(null);
+  const mapRef = useRef(null);
+  const markersRef = useRef([]);
+  const osmMarkersRef = useRef([]);
+  const waypointMarkersRef = useRef([]);
+  const lastOsmBboxRef = useRef(null);
+
+  // Hazard reporting
+  const [reporting, setReporting] = useState(false);
+  const [reportLngLat, setReportLngLat] = useState(null);
+  const [reports, setReports] = useState([]);
+  const [osmNodes, setOsmNodes] = useState([]);
+  const [osmLoading, setOsmLoading] = useState(false);
+
+  // Route planning
+  const [routePanelOpen, setRoutePanelOpen] = useState(false);
+  const [originText, setOriginText] = useState("");
+  const [destText, setDestText] = useState("");
+  const [originCoord, setOriginCoord] = useState(null);
+  const [destCoord, setDestCoord] = useState(null);
+  const [routeClickMode, setRouteClickMode] = useState(null);
+  const [routeInfo, setRouteInfo] = useState(null);
+  const [routeLoading, setRouteLoading] = useState(false);
+  const [hazardWarning, setHazardWarning] = useState(false);
+
+  // Fetch existing reports
+  const fetchReports = useCallback(async () => {
+    const { data, error } = await supabase
+      .from("hazard_reports")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (!error && data) setReports(data);
+  }, []);
+
+  // ── Fly to from global search ──
+
+  const handleFlyTo = useCallback((center, bbox) => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (bbox) {
+      map.fitBounds(
+        [
+          [bbox[0], bbox[1]],
+          [bbox[2], bbox[3]],
+        ],
+        { padding: 60, maxZoom: 16 }
+      );
+    } else {
+      map.flyTo({ center, zoom: 15 });
+    }
+  }, []);
+
+  // ── Draw / clear route on map ──
+
+  const drawRoute = useCallback((map, geometry) => {
+    if (map.getSource("route")) {
+      map.getSource("route").setData(geometry);
+    } else {
+      map.addSource("route", { type: "geojson", data: geometry });
+      map.addLayer({
+        id: "route-line",
+        type: "line",
+        source: "route",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": "#2563eb",
+          "line-width": 5,
+          "line-opacity": 0.85,
+        },
+      });
+    }
+  }, []);
+
+  const clearRoute = useCallback((map) => {
+    if (map.getLayer("route-line")) map.removeLayer("route-line");
+    if (map.getSource("route")) map.removeSource("route");
+  }, []);
+
+  // ── Waypoint markers ──
+
+  const syncWaypointMarkers = useCallback((map, origin, dest) => {
+    waypointMarkersRef.current.forEach((m) => m.remove());
+    waypointMarkersRef.current = [];
+    if (origin) {
+      const m = new mapboxgl.Marker({ element: createWaypointMarkerEl("A") })
+        .setLngLat(origin)
+        .addTo(map);
+      waypointMarkersRef.current.push(m);
+    }
+    if (dest) {
+      const m = new mapboxgl.Marker({ element: createWaypointMarkerEl("B") })
+        .setLngLat(dest)
+        .addTo(map);
+      waypointMarkersRef.current.push(m);
+    }
+  }, []);
+
+  // ── Compute route — safety-first ──
+
+  const computeRoute = useCallback(
+    async (origin, destination) => {
+      const map = mapRef.current;
+      if (!map || !origin || !destination) return;
+
+      setRouteLoading(true);
+      setHazardWarning(false);
+      setRouteInfo(null);
+
+      const routes = await fetchDirections(origin, destination, true);
+      if (routes.length === 0) {
+        setRouteLoading(false);
+        return;
+      }
+
+      let chosen = routes[0];
+      const primaryHasHazard = routePassesNearHazard(
+        chosen.geometry.coordinates,
+        reports
+      );
+
+      if (primaryHasHazard) {
+        const safeAlt = routes
+          .slice(1)
+          .find(
+            (r) => !routePassesNearHazard(r.geometry.coordinates, reports)
+          );
+        if (safeAlt) {
+          chosen = safeAlt;
+        }
+        setHazardWarning(true);
+      }
+
+      const geojson = {
+        type: "Feature",
+        geometry: chosen.geometry,
+      };
+
+      drawRoute(map, geojson);
+      setRouteInfo({
+        distance: (chosen.distance / 1000).toFixed(1),
+        duration: Math.round(chosen.duration / 60),
+        rerouted: primaryHasHazard,
+      });
+
+      const coords = chosen.geometry.coordinates;
+      const routeBounds = coords.reduce(
+        (b, c) => b.extend(c),
+        new mapboxgl.LngLatBounds(coords[0], coords[0])
+      );
+      map.fitBounds(routeBounds, { padding: 80 });
+
+      setRouteLoading(false);
+    },
+    [reports, drawRoute]
+  );
+
+  useEffect(() => {
+    if (originCoord && destCoord) {
+      computeRoute(originCoord, destCoord);
+    }
+  }, [originCoord, destCoord, computeRoute]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (map) syncWaypointMarkers(map, originCoord, destCoord);
+  }, [originCoord, destCoord, syncWaypointMarkers]);
+
+  // ── Initialize map — default NYC ──
+
+  useEffect(() => {
+    const map = new mapboxgl.Map({
+      container: mapContainer.current,
+      style: "mapbox://styles/mapbox/streets-v12",
+      center: [-74.006, 40.7128],
+      zoom: 13,
+    });
+
+    map.on("error", (e) => console.error("Mapbox error:", e.error || e));
+
+    map.addControl(new mapboxgl.NavigationControl(), "top-left");
+    map.addControl(
+      new mapboxgl.GeolocateControl({
+        positionOptions: { enableHighAccuracy: true },
+        trackUserLocation: true,
+      }),
+      "top-left"
+    );
+
+    mapRef.current = map;
+    fetchReports();
+
+    return () => {
+      mapRef.current = null;
+      map.remove();
+    };
+  }, [fetchReports]);
+
+  // ── Sync hazard markers with relative timestamps and photo ──
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    markersRef.current.forEach((m) => m.remove());
+    markersRef.current = [];
+
+    reports.forEach((report) => {
+      const el = createHazardMarkerEl(report.hazard_type);
+      const hazard = HAZARD_TYPES.find((h) => h.value === report.hazard_type);
+      const timeAgo = relativeTime(report.created_at);
+
+      const popup = new mapboxgl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(
+        `<div style="font-family:system-ui;max-width:240px">
+          <strong style="font-size:14px">${hazard?.icon || ""} ${hazard?.label || report.hazard_type}</strong>
+          ${report.description ? `<p style="margin:4px 0 0;font-size:13px;color:#555">${report.description}</p>` : ""}
+          ${report.photo_url ? `<img src="${report.photo_url}" style="margin:6px 0 0;width:100%;max-height:140px;object-fit:cover;border-radius:6px" />` : ""}
+          <p style="margin:4px 0 0;font-size:11px;color:#999">${timeAgo}</p>
+        </div>`
+      );
+
+      const marker = new mapboxgl.Marker({ element: el })
+        .setLngLat([report.lng, report.lat])
+        .setPopup(popup)
+        .addTo(map);
+
+      markersRef.current.push(marker);
+    });
+  }, [reports]);
+
+  // ── Map click handler ──
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    function handleClick(e) {
+      if (reporting) {
+        setReportLngLat(e.lngLat);
+        setReporting(false);
+        return;
+      }
+      if (routeClickMode === "origin") {
+        setOriginCoord([e.lngLat.lng, e.lngLat.lat]);
+        setOriginText(`${e.lngLat.lat.toFixed(5)}, ${e.lngLat.lng.toFixed(5)}`);
+        setRouteClickMode(null);
+        return;
+      }
+      if (routeClickMode === "destination") {
+        setDestCoord([e.lngLat.lng, e.lngLat.lat]);
+        setDestText(`${e.lngLat.lat.toFixed(5)}, ${e.lngLat.lng.toFixed(5)}`);
+        setRouteClickMode(null);
+        return;
+      }
+    }
+
+    map.on("click", handleClick);
+    return () => map.off("click", handleClick);
+  }, [reporting, routeClickMode]);
+
+  // ── Cursor style ──
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const canvas = map.getCanvas?.();
+    if (!canvas) return;
+    canvas.style.cursor = reporting || routeClickMode ? "crosshair" : "";
+  }, [reporting, routeClickMode]);
+
+  // ── Overpass accessibility data with bbox caching ──
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    let aborted = false;
+
+    async function onMoveEnd() {
+      const bounds = map.getBounds();
+      if (!bboxMovedEnough(lastOsmBboxRef.current, bounds)) return;
+      lastOsmBboxRef.current = bounds;
+      setOsmLoading(true);
+      const nodes = await fetchAccessibilityNodes(bounds);
+      if (!aborted) {
+        setOsmNodes(nodes);
+        setOsmLoading(false);
+      }
+    }
+
+    map.on("moveend", onMoveEnd);
+    if (map.loaded()) {
+      onMoveEnd();
+    } else {
+      map.once("load", onMoveEnd);
+    }
+
+    return () => {
+      aborted = true;
+      map.off("moveend", onMoveEnd);
+    };
+  }, []);
+
+  // ── Sync OSM markers ──
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    osmMarkersRef.current.forEach((m) => m.remove());
+    osmMarkersRef.current = [];
+
+    osmNodes.forEach((node) => {
+      const el = createAccessibilityMarkerEl(node.tags?.wheelchair);
+      const name = node.tags?.name || "Accessible location";
+      const type =
+        node.tags?.amenity || node.tags?.shop || node.tags?.tourism || "";
+      const wheelchair = node.tags?.wheelchair;
+
+      const popup = new mapboxgl.Popup({ offset: 14 }).setHTML(
+        `<div style="font-family:system-ui;max-width:200px">
+          <strong style="font-size:14px">♿ ${name}</strong>
+          ${type ? `<p style="margin:4px 0 0;font-size:13px;color:#555;text-transform:capitalize">${type.replace(/_/g, " ")}</p>` : ""}
+          <p style="margin:4px 0 0;font-size:12px;color:${wheelchair === "yes" ? "#0ea5e9" : "#ca8a04"}">
+            Wheelchair: ${wheelchair}
+          </p>
+        </div>`
+      );
+
+      const marker = new mapboxgl.Marker({ element: el })
+        .setLngLat([node.lon, node.lat])
+        .setPopup(popup)
+        .addTo(map);
+
+      osmMarkersRef.current.push(marker);
+    });
+  }, [osmNodes]);
+
+  // ── Hazard report submit (with photo) ──
+
+  async function handleReportSubmit({ hazardType, description, lngLat, photoUrl }) {
+    const { error } = await supabase.from("hazard_reports").insert({
+      hazard_type: hazardType,
+      description: description || null,
+      photo_url: photoUrl || null,
+      lat: lngLat.lat,
+      lng: lngLat.lng,
+    });
+
+    if (error) {
+      alert("Failed to submit report. Please try again.");
+      console.error(error);
+      return;
+    }
+
+    setReportLngLat(null);
+    fetchReports();
+  }
+
+  // ── Clear route ──
+
+  function handleClearRoute() {
+    const map = mapRef.current;
+    if (map) clearRoute(map);
+    setOriginCoord(null);
+    setDestCoord(null);
+    setOriginText("");
+    setDestText("");
+    setRouteInfo(null);
+    setHazardWarning(false);
+    setRouteClickMode(null);
+    waypointMarkersRef.current.forEach((m) => m.remove());
+    waypointMarkersRef.current = [];
+  }
+
+  return (
+    <div className="relative w-full" style={{ height: "100vh" }}>
+      <div ref={mapContainer} className="w-full" style={{ height: "100vh" }} />
+
+      {/* ── Global location search ── */}
+      <LocationSearchBar onFlyTo={handleFlyTo} />
+
+      {/* ── OSM loading indicator ── */}
+      {osmLoading && (
+        <div className="fixed bottom-4 left-4 z-30 rounded-full bg-white/90 px-4 py-1.5 text-xs font-medium text-gray-500 shadow">
+          Loading wheelchair data...
+        </div>
+      )}
+
+      {/* ── Route panel ── */}
+      {routePanelOpen && (
+        <div className="fixed left-4 top-16 z-40 w-80 rounded-2xl bg-white p-4 shadow-xl">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-base font-bold text-gray-900">Route</h2>
+            <button
+              onClick={() => {
+                setRoutePanelOpen(false);
+                handleClearRoute();
+              }}
+              className="text-lg text-gray-400 hover:text-gray-600"
+            >
+              &#10005;
+            </button>
+          </div>
+
+          <p className="mb-3 flex items-center gap-1.5 rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700">
+            <span>🛡️</span> Safety-first routing enabled
+          </p>
+
+          <div className="mb-2 flex flex-col gap-2">
+            <SearchInput
+              placeholder="Origin — search or click map"
+              value={originText}
+              onChange={setOriginText}
+              onSelect={(coord) => setOriginCoord(coord)}
+              onClickSet={() =>
+                setRouteClickMode((m) => (m === "origin" ? null : "origin"))
+              }
+              clickActive={routeClickMode === "origin"}
+            />
+            <SearchInput
+              placeholder="Destination — search or click map"
+              value={destText}
+              onChange={setDestText}
+              onSelect={(coord) => setDestCoord(coord)}
+              onClickSet={() =>
+                setRouteClickMode((m) =>
+                  m === "destination" ? null : "destination"
+                )
+              }
+              clickActive={routeClickMode === "destination"}
+            />
+          </div>
+
+          {routeLoading && (
+            <p className="mt-2 text-center text-sm text-gray-500">
+              Finding safest route...
+            </p>
+          )}
+
+          {routeInfo && (
+            <div className="mt-3 flex items-center justify-between rounded-lg bg-blue-50 px-3 py-2 text-sm">
+              <span className="font-medium text-blue-800">
+                {routeInfo.distance} km
+              </span>
+              <span className="text-blue-600">
+                ~{routeInfo.duration} min walk
+              </span>
+            </div>
+          )}
+
+          {routeInfo && (
+            <button
+              onClick={handleClearRoute}
+              className="mt-2 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-600 hover:bg-gray-50"
+            >
+              Clear route
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* ── Hazard warning banner ── */}
+      {hazardWarning && (
+        <div className="fixed left-1/2 top-16 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full bg-amber-500 px-5 py-2 text-sm font-semibold text-white shadow-lg">
+          <span>⚠️</span>
+          Hazard detected on route — showing safer alternative.
+        </div>
+      )}
+
+      {/* ── Route click mode banner ── */}
+      {routeClickMode && !hazardWarning && (
+        <div className="fixed left-1/2 top-16 z-40 -translate-x-1/2 rounded-full bg-gray-900/80 px-5 py-2 text-sm font-medium text-white shadow-lg backdrop-blur">
+          Click the map to set your{" "}
+          {routeClickMode === "origin" ? "origin" : "destination"}
+        </div>
+      )}
+
+      {/* ── Floating buttons ── */}
+      <div className="fixed bottom-8 right-8 z-40 flex flex-col items-end gap-3">
+        {!routePanelOpen && (
+          <button
+            onClick={() => {
+              setRoutePanelOpen(true);
+              setReporting(false);
+            }}
+            className="flex items-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-semibold text-gray-800 shadow-lg hover:bg-gray-50"
+          >
+            <span className="text-base">🧭</span> Route
+          </button>
+        )}
+        <button
+          onClick={() => {
+            setReporting((r) => !r);
+            setRouteClickMode(null);
+          }}
+          className={`flex items-center gap-2 rounded-full px-6 py-3 text-sm font-semibold shadow-lg transition ${
+            reporting
+              ? "bg-red-500 text-white hover:bg-red-600"
+              : "bg-blue-600 text-white hover:bg-blue-700"
+          }`}
+        >
+          {reporting ? (
+            <>
+              <span className="text-base">&#10005;</span> Cancel
+            </>
+          ) : (
+            <>
+              <span className="text-base">&#9872;</span> Report Hazard
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* ── Tap prompt for reporting ── */}
+      {reporting && (
+        <div className="fixed left-1/2 top-16 z-40 -translate-x-1/2 rounded-full bg-gray-900/80 px-5 py-2 text-sm font-medium text-white shadow-lg backdrop-blur">
+          Tap the map where the hazard is located
+        </div>
+      )}
+
+      {/* ── Report modal ── */}
+      {reportLngLat && (
+        <ReportModal
+          lngLat={reportLngLat}
+          onClose={() => setReportLngLat(null)}
+          onSubmit={handleReportSubmit}
+        />
+      )}
+    </div>
+  );
+}
