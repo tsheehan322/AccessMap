@@ -7,6 +7,7 @@ create table hazard_reports (
   photo_url text,
   lat double precision not null,
   lng double precision not null,
+  severity integer default 2 check (severity in (1, 2, 3)),
   created_at timestamptz default now()
 );
 

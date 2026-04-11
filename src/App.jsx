@@ -7,20 +7,40 @@ mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_TOKEN;
 const TOKEN = import.meta.env.VITE_MAPBOX_TOKEN;
 
 const HAZARD_TYPES = [
-  { value: "rocky_sidewalk", label: "Rocky Sidewalk", icon: "🪨" },
-  { value: "construction_blockage", label: "Construction Blockage", icon: "🚧" },
-  { value: "blocked_ramp", label: "Blocked Ramp", icon: "⛔" },
-  { value: "overgrown_tree", label: "Overgrown Tree", icon: "🌳" },
-  { value: "other", label: "Other", icon: "⚠️" },
+  { value: "rocky_sidewalk", label: "Rocky Sidewalk", icon: "\u{1FAA8}" },
+  { value: "construction_blockage", label: "Construction Blockage", icon: "\u{1F6A7}" },
+  { value: "blocked_ramp", label: "Blocked Ramp", icon: "\u26D4" },
+  { value: "overgrown_tree", label: "Overgrown Tree", icon: "\u{1F333}" },
+  { value: "other", label: "Other", icon: "\u26A0\uFE0F" },
 ];
 
-const HAZARD_COLORS = {
-  rocky_sidewalk: "#ef4444",
-  construction_blockage: "#f59e0b",
-  blocked_ramp: "#8b5cf6",
-  overgrown_tree: "#22c55e",
-  other: "#6b7280",
+const SEVERITY_COLORS = {
+  1: "#FF9999",
+  2: "#FF4444",
+  3: "#CC0000",
 };
+
+const SEVERITY_LABELS = {
+  1: { label: "Minor", desc: "Affects wheelchair users (e.g. overgrown tree)" },
+  2: { label: "Moderate", desc: "Affects most mobility aid users" },
+  3: { label: "Severe", desc: "Blocks all mobility aid users (e.g. construction blockage)" },
+};
+
+const DEFAULT_SEVERITY = {
+  overgrown_tree: 1,
+  rocky_sidewalk: 1,
+  blocked_ramp: 2,
+  construction_blockage: 3,
+  other: 2,
+};
+
+const USER_TYPES = [
+  "Wheelchair User",
+  "Courier",
+  "Parent with Stroller",
+  "Cyclist",
+  "Other",
+];
 
 // ── Relative time formatter ──
 
@@ -53,8 +73,26 @@ function buildOverpassQuery(bounds) {
   return `[out:json][timeout:15];(node["wheelchair"="yes"](${bbox});node["wheelchair"="limited"](${bbox}););out body;`;
 }
 
+function buildSubwayOverpassQuery(bounds) {
+  const { _sw, _ne } = bounds;
+  const bbox = `${_sw.lat},${_sw.lng},${_ne.lat},${_ne.lng}`;
+  return `[out:json][timeout:15];(node["railway"="station"]["station"="subway"]["wheelchair"="no"](${bbox});node["railway"="station"]["station"="subway"]["wheelchair"="limited"](${bbox}););out body;`;
+}
+
 async function fetchAccessibilityNodes(bounds) {
   const query = buildOverpassQuery(bounds);
+  const res = await fetch(OVERPASS_URL, {
+    method: "POST",
+    body: `data=${encodeURIComponent(query)}`,
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  });
+  if (!res.ok) return [];
+  const json = await res.json();
+  return json.elements || [];
+}
+
+async function fetchInaccessibleSubways(bounds) {
+  const query = buildSubwayOverpassQuery(bounds);
   const res = await fetch(OVERPASS_URL, {
     method: "POST",
     body: `data=${encodeURIComponent(query)}`,
@@ -148,14 +186,33 @@ function createAccessibilityMarkerEl(wheelchair) {
   return el;
 }
 
-function createHazardMarkerEl(hazardType) {
+function createSubwayMarkerEl() {
+  const el = document.createElement("div");
+  el.style.width = "22px";
+  el.style.height = "22px";
+  el.style.borderRadius = "50%";
+  el.style.border = "2px solid white";
+  el.style.backgroundColor = "#facc15";
+  el.style.boxShadow = "0 1px 4px rgba(0,0,0,0.25)";
+  el.style.cursor = "pointer";
+  el.style.display = "flex";
+  el.style.alignItems = "center";
+  el.style.justifyContent = "center";
+  el.style.fontSize = "11px";
+  el.style.fontWeight = "700";
+  el.style.color = "#92400e";
+  el.textContent = "M";
+  return el;
+}
+
+function createHazardMarkerEl(severity = 2) {
   const el = document.createElement("div");
   el.className = "hazard-marker";
   el.style.width = "28px";
   el.style.height = "28px";
   el.style.borderRadius = "50%";
   el.style.border = "3px solid white";
-  el.style.backgroundColor = HAZARD_COLORS[hazardType] || "#6b7280";
+  el.style.backgroundColor = SEVERITY_COLORS[severity] || SEVERITY_COLORS[2];
   el.style.boxShadow = "0 2px 6px rgba(0,0,0,0.3)";
   el.style.cursor = "pointer";
   return el;
@@ -233,7 +290,7 @@ function SearchInput({ placeholder, value, onChange, onSelect, onClickSet, click
                 : "border-gray-300 bg-white text-gray-600 hover:bg-gray-50"
             }`}
           >
-            📍
+            {"\u{1F4CD}"}
           </button>
         )}
       </div>
@@ -319,15 +376,236 @@ function LocationSearchBar({ onFlyTo }) {
   );
 }
 
+// ── Onboarding modal ──
+
+function OnboardingModal({ onComplete }) {
+  const [userType, setUserType] = useState("");
+  const [shareData, setShareData] = useState(false);
+
+  function handleGetStarted() {
+    const prefs = { userType, shareData, onboardedAt: new Date().toISOString() };
+    localStorage.setItem("accessmap_onboarded", "true");
+    localStorage.setItem("accessmap_prefs", JSON.stringify(prefs));
+    onComplete();
+  }
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4">
+      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+        <div className="mb-4 text-center">
+          <div className="mx-auto mb-2 flex h-14 w-14 items-center justify-center rounded-full bg-blue-100">
+            <span className="text-2xl">{"\u267F"}</span>
+          </div>
+          <h1 className="text-2xl font-bold text-gray-900">AccessMap</h1>
+          <p className="mt-1 text-sm text-gray-500">
+            Community-powered accessibility navigation. Report hazards, find
+            accessible routes, and help make streets safer for everyone.
+          </p>
+        </div>
+
+        <fieldset className="mb-4">
+          <legend className="mb-2 text-sm font-medium text-gray-700">
+            I am a:
+          </legend>
+          <div className="flex flex-wrap gap-2">
+            {USER_TYPES.map((type) => (
+              <button
+                key={type}
+                type="button"
+                onClick={() => setUserType(type)}
+                className={`rounded-full px-3 py-1.5 text-sm font-medium transition ${
+                  userType === type
+                    ? "bg-blue-600 text-white"
+                    : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+                }`}
+              >
+                {type}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+
+        <div className="mb-5 rounded-lg bg-gray-50 p-3">
+          <label className="flex cursor-pointer items-start gap-3">
+            <input
+              type="checkbox"
+              checked={shareData}
+              onChange={(e) => setShareData(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+            />
+            <div>
+              <span className="text-sm font-medium text-gray-800">
+                Share anonymous movement data
+              </span>
+              <p className="mt-0.5 text-xs text-gray-500">
+                Help improve routes for everyone. We collect only anonymized
+                route preferences and general area usage — never your precise
+                location history or personal information.
+              </p>
+            </div>
+          </label>
+        </div>
+
+        <button
+          onClick={handleGetStarted}
+          className="w-full rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow hover:bg-blue-700 transition"
+        >
+          Get Started
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── Data dashboard panel ──
+
+function DataDashboard({ onClose }) {
+  const [stats, setStats] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    async function load() {
+      setLoading(true);
+      const { data: allReports, error } = await supabase
+        .from("hazard_reports")
+        .select("hazard_type, created_at");
+
+      if (error || !allReports) {
+        setLoading(false);
+        return;
+      }
+
+      const total = allReports.length;
+      const byCategory = {};
+      HAZARD_TYPES.forEach((h) => (byCategory[h.value] = 0));
+      const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+      let last24h = 0;
+
+      allReports.forEach((r) => {
+        byCategory[r.hazard_type] = (byCategory[r.hazard_type] || 0) + 1;
+        if (new Date(r.created_at).getTime() > oneDayAgo) last24h++;
+      });
+
+      setStats({ total, byCategory, last24h });
+      setLoading(false);
+    }
+    load();
+  }, []);
+
+  return (
+    <div className="fixed bottom-20 left-4 z-40 w-72 rounded-2xl bg-white p-4 shadow-xl">
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-sm font-bold text-gray-900">Data Dashboard</h2>
+        <button
+          onClick={onClose}
+          className="text-lg text-gray-400 hover:text-gray-600"
+        >
+          &#10005;
+        </button>
+      </div>
+
+      {loading ? (
+        <p className="text-center text-sm text-gray-500">Loading stats...</p>
+      ) : stats ? (
+        <>
+          <div className="mb-3 grid grid-cols-2 gap-2">
+            <div className="rounded-lg bg-blue-50 p-2 text-center">
+              <p className="text-xl font-bold text-blue-700">{stats.total}</p>
+              <p className="text-xs text-blue-600">Total Hazards</p>
+            </div>
+            <div className="rounded-lg bg-amber-50 p-2 text-center">
+              <p className="text-xl font-bold text-amber-700">{stats.last24h}</p>
+              <p className="text-xs text-amber-600">Last 24h</p>
+            </div>
+          </div>
+
+          <div className="mb-3 space-y-1.5">
+            {HAZARD_TYPES.map((h) => (
+              <div key={h.value} className="flex items-center justify-between text-xs">
+                <span className="text-gray-600">
+                  {h.icon} {h.label}
+                </span>
+                <span className="font-semibold text-gray-800">
+                  {stats.byCategory[h.value] || 0}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <p className="text-center text-[10px] font-medium uppercase tracking-wide text-gray-400">
+            Data powering safer routes
+          </p>
+        </>
+      ) : (
+        <p className="text-center text-sm text-gray-500">Unable to load data.</p>
+      )}
+    </div>
+  );
+}
+
+// ── Map legend ──
+
+function MapLegend() {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="fixed bottom-24 right-8 z-40">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-700 shadow-lg hover:bg-gray-50 transition"
+      >
+        {open ? "Hide Legend" : "Legend"}
+      </button>
+
+      {open && (
+        <div className="absolute bottom-10 right-0 mt-2 w-56 rounded-xl bg-white p-3 shadow-xl">
+          <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-gray-500">
+            Map Key
+          </h3>
+          <div className="space-y-2">
+            <LegendItem color="#0ea5e9" label="Wheelchair Accessible (OSM)" />
+            <LegendItem color="#facc15" label="Inaccessible Subway Station" border />
+            <LegendItem color="#FF9999" label="Minor Hazard (Severity 1)" />
+            <LegendItem color="#FF4444" label="Moderate Hazard (Severity 2)" />
+            <LegendItem color="#CC0000" label="Severe Hazard (Severity 3)" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LegendItem({ color, label, border }) {
+  return (
+    <div className="flex items-center gap-2">
+      <span
+        className="inline-block h-3.5 w-3.5 shrink-0 rounded-full"
+        style={{
+          backgroundColor: color,
+          border: border ? "2px solid #92400e" : "2px solid white",
+          boxShadow: "0 0 0 1px rgba(0,0,0,0.1)",
+        }}
+      />
+      <span className="text-xs text-gray-600">{label}</span>
+    </div>
+  );
+}
+
 // ── Report modal ──
 
 function ReportModal({ lngLat, onClose, onSubmit }) {
   const [hazardType, setHazardType] = useState("");
+  const [severity, setSeverity] = useState(2);
   const [description, setDescription] = useState("");
   const [otherLabel, setOtherLabel] = useState("");
   const [photoFile, setPhotoFile] = useState(null);
   const [photoPreview, setPhotoPreview] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+
+  function handleHazardTypeChange(value) {
+    setHazardType(value);
+    setSeverity(DEFAULT_SEVERITY[value] || 2);
+  }
 
   function handlePhotoChange(e) {
     const file = e.target.files?.[0];
@@ -356,10 +634,10 @@ function ReportModal({ lngLat, onClose, onSubmit }) {
 
     const desc =
       hazardType === "other"
-        ? [otherLabel.trim(), description].filter(Boolean).join(" — ")
+        ? [otherLabel.trim(), description].filter(Boolean).join(" \u2014 ")
         : description;
 
-    await onSubmit({ hazardType, description: desc, lngLat, photoUrl });
+    await onSubmit({ hazardType, severity, description: desc, lngLat, photoUrl });
     setSubmitting(false);
   }
 
@@ -385,7 +663,7 @@ function ReportModal({ lngLat, onClose, onSubmit }) {
               <button
                 key={h.value}
                 type="button"
-                onClick={() => setHazardType(h.value)}
+                onClick={() => handleHazardTypeChange(h.value)}
                 className={`flex items-center gap-2 rounded-lg border-2 px-3 py-2 text-left text-sm font-medium transition ${
                   hazardType === h.value
                     ? "border-blue-600 bg-blue-50 text-blue-700"
@@ -414,6 +692,42 @@ function ReportModal({ lngLat, onClose, onSubmit }) {
           </label>
         )}
 
+        {/* Severity selector */}
+        {hazardType && (
+          <fieldset className="mb-4">
+            <legend className="mb-2 text-sm font-medium text-gray-700">
+              Severity
+            </legend>
+            <div className="space-y-1.5">
+              {[1, 2, 3].map((level) => (
+                <button
+                  key={level}
+                  type="button"
+                  onClick={() => setSeverity(level)}
+                  className={`flex w-full items-center gap-3 rounded-lg border-2 px-3 py-2 text-left text-sm transition ${
+                    severity === level
+                      ? "border-blue-600 bg-blue-50"
+                      : "border-gray-200 bg-white hover:border-gray-300"
+                  }`}
+                >
+                  <span
+                    className="inline-block h-4 w-4 shrink-0 rounded-full"
+                    style={{ backgroundColor: SEVERITY_COLORS[level] }}
+                  />
+                  <div>
+                    <span className={`font-medium ${severity === level ? "text-blue-700" : "text-gray-800"}`}>
+                      {level} &mdash; {SEVERITY_LABELS[level].label}
+                    </span>
+                    <p className="text-xs text-gray-500">
+                      {SEVERITY_LABELS[level].desc}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </fieldset>
+        )}
+
         {/* Photo upload */}
         <div className="mb-4">
           <span className="mb-1 block text-sm font-medium text-gray-700">
@@ -436,7 +750,7 @@ function ReportModal({ lngLat, onClose, onSubmit }) {
             </div>
           ) : (
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-gray-300 px-4 py-3 text-sm text-gray-500 hover:border-gray-400 hover:text-gray-600">
-              <span>📷</span> Add a photo
+              <span>{"\u{1F4F7}"}</span> Add a photo
               <input
                 type="file"
                 accept="image/jpeg,image/png,image/heic"
@@ -488,14 +802,25 @@ export default function App() {
   const mapRef = useRef(null);
   const markersRef = useRef([]);
   const osmMarkersRef = useRef([]);
+  const subwayMarkersRef = useRef([]);
   const waypointMarkersRef = useRef([]);
   const lastOsmBboxRef = useRef(null);
+  const lastSubwayBboxRef = useRef(null);
+
+  // Onboarding
+  const [showOnboarding, setShowOnboarding] = useState(
+    () => !localStorage.getItem("accessmap_onboarded")
+  );
+
+  // Dashboard
+  const [dashboardOpen, setDashboardOpen] = useState(false);
 
   // Hazard reporting
   const [reporting, setReporting] = useState(false);
   const [reportLngLat, setReportLngLat] = useState(null);
   const [reports, setReports] = useState([]);
   const [osmNodes, setOsmNodes] = useState([]);
+  const [subwayStations, setSubwayStations] = useState([]);
   const [osmLoading, setOsmLoading] = useState(false);
 
   // Route planning
@@ -681,7 +1006,7 @@ export default function App() {
     };
   }, [fetchReports]);
 
-  // ── Sync hazard markers with relative timestamps and photo ──
+  // ── Sync hazard markers with severity colors ──
 
   useEffect(() => {
     const map = mapRef.current;
@@ -691,13 +1016,15 @@ export default function App() {
     markersRef.current = [];
 
     reports.forEach((report) => {
-      const el = createHazardMarkerEl(report.hazard_type);
+      const el = createHazardMarkerEl(report.severity ?? 2);
       const hazard = HAZARD_TYPES.find((h) => h.value === report.hazard_type);
       const timeAgo = relativeTime(report.created_at);
+      const sevLabel = SEVERITY_LABELS[report.severity ?? 2];
 
       const popup = new mapboxgl.Popup({ offset: 18, maxWidth: "260px" }).setHTML(
         `<div style="font-family:system-ui;max-width:240px">
           <strong style="font-size:14px">${hazard?.icon || ""} ${hazard?.label || report.hazard_type}</strong>
+          <span style="display:inline-block;margin-left:6px;font-size:11px;padding:1px 6px;border-radius:8px;background:${SEVERITY_COLORS[report.severity ?? 2]};color:white">${sevLabel?.label || "Moderate"}</span>
           ${report.description ? `<p style="margin:4px 0 0;font-size:13px;color:#555">${report.description}</p>` : ""}
           ${report.photo_url ? `<img src="${report.photo_url}" style="margin:6px 0 0;width:100%;max-height:140px;object-fit:cover;border-radius:6px" />` : ""}
           <p style="margin:4px 0 0;font-size:11px;color:#999">${timeAgo}</p>
@@ -786,6 +1113,35 @@ export default function App() {
     };
   }, []);
 
+  // ── Fetch inaccessible subway stations on map move ──
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    let aborted = false;
+
+    async function onMoveEnd() {
+      const bounds = map.getBounds();
+      if (!bboxMovedEnough(lastSubwayBboxRef.current, bounds)) return;
+      lastSubwayBboxRef.current = bounds;
+      const stations = await fetchInaccessibleSubways(bounds);
+      if (!aborted) setSubwayStations(stations);
+    }
+
+    map.on("moveend", onMoveEnd);
+    if (map.loaded()) {
+      onMoveEnd();
+    } else {
+      map.once("load", onMoveEnd);
+    }
+
+    return () => {
+      aborted = true;
+      map.off("moveend", onMoveEnd);
+    };
+  }, []);
+
   // ── Sync OSM markers ──
 
   useEffect(() => {
@@ -804,7 +1160,7 @@ export default function App() {
 
       const popup = new mapboxgl.Popup({ offset: 14 }).setHTML(
         `<div style="font-family:system-ui;max-width:200px">
-          <strong style="font-size:14px">♿ ${name}</strong>
+          <strong style="font-size:14px">\u267F ${name}</strong>
           ${type ? `<p style="margin:4px 0 0;font-size:13px;color:#555;text-transform:capitalize">${type.replace(/_/g, " ")}</p>` : ""}
           <p style="margin:4px 0 0;font-size:12px;color:${wheelchair === "yes" ? "#0ea5e9" : "#ca8a04"}">
             Wheelchair: ${wheelchair}
@@ -821,11 +1177,45 @@ export default function App() {
     });
   }, [osmNodes]);
 
-  // ── Hazard report submit (with photo) ──
+  // ── Sync subway station markers ──
 
-  async function handleReportSubmit({ hazardType, description, lngLat, photoUrl }) {
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    subwayMarkersRef.current.forEach((m) => m.remove());
+    subwayMarkersRef.current = [];
+
+    subwayStations.forEach((station) => {
+      const el = createSubwayMarkerEl();
+      const name = station.tags?.name || "Subway Station";
+      const wheelchair = station.tags?.wheelchair || "no";
+
+      const popup = new mapboxgl.Popup({ offset: 14 }).setHTML(
+        `<div style="font-family:system-ui;max-width:200px">
+          <strong style="font-size:14px">\u{1F687} ${name}</strong>
+          <p style="margin:4px 0 0;font-size:12px;color:#ca8a04">
+            Wheelchair: ${wheelchair}
+          </p>
+          <p style="margin:4px 0 0;font-size:11px;color:#999">Inaccessible station</p>
+        </div>`
+      );
+
+      const marker = new mapboxgl.Marker({ element: el })
+        .setLngLat([station.lon, station.lat])
+        .setPopup(popup)
+        .addTo(map);
+
+      subwayMarkersRef.current.push(marker);
+    });
+  }, [subwayStations]);
+
+  // ── Hazard report submit (with severity) ──
+
+  async function handleReportSubmit({ hazardType, severity, description, lngLat, photoUrl }) {
     const { error } = await supabase.from("hazard_reports").insert({
       hazard_type: hazardType,
+      severity: severity,
       description: description || null,
       photo_url: photoUrl || null,
       lat: lngLat.lat,
@@ -862,6 +1252,11 @@ export default function App() {
     <div className="relative w-full" style={{ height: "100vh" }}>
       <div ref={mapContainer} className="w-full" style={{ height: "100vh" }} />
 
+      {/* ── Onboarding modal ── */}
+      {showOnboarding && (
+        <OnboardingModal onComplete={() => setShowOnboarding(false)} />
+      )}
+
       {/* ── Global location search ── */}
       <LocationSearchBar onFlyTo={handleFlyTo} />
 
@@ -870,6 +1265,21 @@ export default function App() {
         <div className="fixed bottom-4 left-4 z-30 rounded-full bg-white/90 px-4 py-1.5 text-xs font-medium text-gray-500 shadow">
           Loading wheelchair data...
         </div>
+      )}
+
+      {/* ── Data dashboard button ── */}
+      {!dashboardOpen && !osmLoading && (
+        <button
+          onClick={() => setDashboardOpen(true)}
+          className="fixed bottom-4 left-4 z-30 rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-700 shadow-lg hover:bg-gray-50 transition"
+        >
+          {"\u{1F4CA}"} Stats
+        </button>
+      )}
+
+      {/* ── Data dashboard panel ── */}
+      {dashboardOpen && (
+        <DataDashboard onClose={() => setDashboardOpen(false)} />
       )}
 
       {/* ── Route panel ── */}
@@ -889,12 +1299,12 @@ export default function App() {
           </div>
 
           <p className="mb-3 flex items-center gap-1.5 rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700">
-            <span>🛡️</span> Safety-first routing enabled
+            <span>{"\u{1F6E1}\uFE0F"}</span> Safety-first routing enabled
           </p>
 
           <div className="mb-2 flex flex-col gap-2">
             <SearchInput
-              placeholder="Origin — search or click map"
+              placeholder="Origin \u2014 search or click map"
               value={originText}
               onChange={setOriginText}
               onSelect={(coord) => setOriginCoord(coord)}
@@ -904,7 +1314,7 @@ export default function App() {
               clickActive={routeClickMode === "origin"}
             />
             <SearchInput
-              placeholder="Destination — search or click map"
+              placeholder="Destination \u2014 search or click map"
               value={destText}
               onChange={setDestText}
               onSelect={(coord) => setDestCoord(coord)}
@@ -948,7 +1358,7 @@ export default function App() {
       {/* ── Hazard warning banner ── */}
       {hazardWarning && (
         <div className="fixed left-1/2 top-16 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full bg-amber-500 px-5 py-2 text-sm font-semibold text-white shadow-lg">
-          <span>⚠️</span>
+          <span>{"\u26A0\uFE0F"}</span>
           Hazard detected on route — showing safer alternative.
         </div>
       )}
@@ -961,6 +1371,9 @@ export default function App() {
         </div>
       )}
 
+      {/* ── Map legend ── */}
+      <MapLegend />
+
       {/* ── Floating buttons ── */}
       <div className="fixed bottom-8 right-8 z-40 flex flex-col items-end gap-3">
         {!routePanelOpen && (
@@ -971,7 +1384,7 @@ export default function App() {
             }}
             className="flex items-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-semibold text-gray-800 shadow-lg hover:bg-gray-50"
           >
-            <span className="text-base">🧭</span> Route
+            <span className="text-base">{"\u{1F9ED}"}</span> Route
           </button>
         )}
         <button
