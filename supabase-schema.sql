@@ -24,6 +24,11 @@ create policy "Public insert access"
   on hazard_reports for insert
   with check (true);
 
+-- Allow anyone to delete reports (for now — no auth)
+create policy "Public delete access"
+  on hazard_reports for delete
+  using (true);
+
 -- Create storage bucket for hazard photos with public read access
 insert into storage.buckets (id, name, public)
 values ('hazard-photos', 'hazard-photos', true);

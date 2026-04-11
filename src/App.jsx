@@ -6,6 +6,9 @@ import { supabase } from "./lib/supabase";
 mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_TOKEN;
 const TOKEN = import.meta.env.VITE_MAPBOX_TOKEN;
 
+// TODO: remove before production
+localStorage.removeItem("accessmap_onboarded");
+
 const HAZARD_TYPES = [
   { value: "rocky_sidewalk", label: "Rocky Sidewalk", icon: "\u{1FAA8}" },
   { value: "construction_blockage", label: "Construction Blockage", icon: "\u{1F6A7}" },
@@ -315,7 +318,7 @@ function LocationSearchBar({ onFlyTo }) {
   }
 
   return (
-    <div className="fixed left-1/2 top-4 z-30 w-96 max-w-[calc(100%-2rem)] -translate-x-1/2">
+    <div className="fixed left-1/2 top-4 z-30 w-[calc(100%-2rem)] sm:w-80 md:w-96 max-w-[calc(100%-2rem)] -translate-x-1/2">
       <div className="relative">
         <input
           type="text"
@@ -519,7 +522,7 @@ function MapLegend() {
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="fixed bottom-24 right-8 z-40">
+    <div className="fixed bottom-[4.5rem] right-4 z-40 sm:bottom-24 sm:right-8">
       <button
         onClick={() => setOpen((o) => !o)}
         className="rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-700 shadow-lg hover:bg-gray-50 transition"
@@ -611,10 +614,10 @@ function ReportModal({ lngLat, onClose, onSubmit }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+    <div className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/50 p-0 md:p-4">
       <form
         onSubmit={handleSubmit}
-        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-6 shadow-xl"
+        className="h-full w-full rounded-none bg-white p-5 shadow-xl overflow-y-auto md:max-h-[90vh] md:max-w-lg md:rounded-2xl md:p-8 md:h-auto"
       >
         <h2 className="mb-1 text-xl font-bold text-gray-900">
           Report a Hazard
@@ -781,6 +784,9 @@ export default function App() {
 
   // Dashboard
   const [dashboardOpen, setDashboardOpen] = useState(false);
+
+  // Mobile preview
+  const [mobilePreview, setMobilePreview] = useState(false);
 
   // Hazard reporting
   const [reporting, setReporting] = useState(false);
@@ -993,8 +999,26 @@ export default function App() {
           ${report.description ? `<p style="margin:4px 0 0;font-size:13px;color:#555">${report.description}</p>` : ""}
           ${report.photo_url ? `<img src="${report.photo_url}" style="margin:6px 0 0;width:100%;max-height:140px;object-fit:cover;border-radius:6px" />` : ""}
           <p style="margin:4px 0 0;font-size:11px;color:#999">${timeAgo}</p>
+          <button data-delete-report="${report.id}" style="margin:8px 0 0;width:100%;padding:5px 0;font-size:12px;font-weight:600;color:#dc2626;background:none;border:1px solid #fca5a5;border-radius:6px;cursor:pointer">Delete Report</button>
         </div>`
       );
+
+      popup.on("open", () => {
+        const btn = document.querySelector(`[data-delete-report="${report.id}"]`);
+        if (btn) {
+          btn.onclick = async () => {
+            if (!confirm("Are you sure you want to delete this report?")) return;
+            const { error } = await supabase.from("hazard_reports").delete().eq("id", report.id);
+            if (error) {
+              console.error("[AccessMap] Delete error:", error);
+              alert("Failed to delete report: " + (error.message || "Unknown error"));
+              return;
+            }
+            marker.remove();
+            fetchReports();
+          };
+        }
+      });
 
       const marker = new mapboxgl.Marker({ element: el })
         .setLngLat([report.lng, report.lat])
@@ -1003,7 +1027,7 @@ export default function App() {
 
       markersRef.current.push(marker);
     });
-  }, [reports]);
+  }, [reports, fetchReports]);
 
   // ── Map click handler ──
 
@@ -1110,21 +1134,30 @@ export default function App() {
   // ── Hazard report submit (with severity) ──
 
   async function handleReportSubmit({ hazardType, severity, description, lngLat, photoUrl }) {
-    const { error } = await supabase.from("hazard_reports").insert({
+    console.log("[AccessMap] handleReportSubmit called", { hazardType, severity, description, lngLat, photoUrl });
+    console.log("[AccessMap] Supabase URL:", import.meta.env.VITE_SUPABASE_URL);
+    console.log("[AccessMap] Supabase key present:", !!import.meta.env.VITE_SUPABASE_ANON_KEY);
+
+    const payload = {
       hazard_type: hazardType,
       severity: severity,
       description: description || null,
       photo_url: photoUrl || null,
       lat: lngLat.lat,
       lng: lngLat.lng,
-    });
+    };
+    console.log("[AccessMap] Inserting payload:", payload);
+
+    const { data, error } = await supabase.from("hazard_reports").insert(payload).select();
 
     if (error) {
-      alert("Failed to submit report. Please try again.");
-      console.error(error);
+      console.error("[AccessMap] Supabase insert error:", JSON.stringify(error, null, 2));
+      console.error("[AccessMap] Error code:", error.code, "Message:", error.message, "Details:", error.details, "Hint:", error.hint);
+      alert("Failed to submit report: " + (error.message || "Unknown error"));
       return;
     }
 
+    console.log("[AccessMap] Insert successful, returned data:", data);
     setReportLngLat(null);
     fetchReports();
   }
@@ -1145,7 +1178,7 @@ export default function App() {
     waypointMarkersRef.current = [];
   }
 
-  return (
+  const appContent = (
     <div className="relative w-full" style={{ height: "100vh" }}>
       <div ref={mapContainer} className="w-full" style={{ height: "100vh" }} />
 
@@ -1161,7 +1194,7 @@ export default function App() {
       {!dashboardOpen && (
         <button
           onClick={() => setDashboardOpen(true)}
-          className="fixed bottom-4 left-4 z-30 rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-700 shadow-lg hover:bg-gray-50 transition"
+          className="fixed bottom-20 left-4 z-30 rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-700 shadow-lg hover:bg-gray-50 transition sm:bottom-4"
         >
           {"\u{1F4CA}"} Stats
         </button>
@@ -1174,7 +1207,7 @@ export default function App() {
 
       {/* ── Route panel ── */}
       {routePanelOpen && (
-        <div className="fixed left-4 top-16 z-40 w-80 rounded-2xl bg-white p-4 shadow-xl">
+        <div className="fixed left-2 right-2 top-14 z-40 rounded-xl bg-white p-3 shadow-xl sm:left-4 sm:right-auto sm:top-16 sm:w-72 sm:rounded-2xl sm:p-4 md:w-80">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-base font-bold text-gray-900">Route</h2>
             <button
@@ -1265,14 +1298,14 @@ export default function App() {
       <MapLegend />
 
       {/* ── Floating buttons ── */}
-      <div className="fixed bottom-8 right-8 z-40 flex flex-col items-end gap-3">
+      <div className="fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2 sm:bottom-8 sm:right-8 sm:gap-3">
         {!routePanelOpen && (
           <button
             onClick={() => {
               setRoutePanelOpen(true);
               setReporting(false);
             }}
-            className="flex items-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-semibold text-gray-800 shadow-lg hover:bg-gray-50"
+            className="flex items-center gap-2 rounded-full bg-white px-4 py-2.5 text-xs font-semibold text-gray-800 shadow-lg hover:bg-gray-50 sm:px-6 sm:py-3 sm:text-sm"
           >
             <span className="text-base">{"\u{1F9ED}"}</span> Route
           </button>
@@ -1282,7 +1315,7 @@ export default function App() {
             setReporting((r) => !r);
             setRouteClickMode(null);
           }}
-          className={`flex items-center gap-2 rounded-full px-6 py-3 text-sm font-semibold shadow-lg transition ${
+          className={`flex items-center gap-2 rounded-full px-4 py-2.5 text-xs font-semibold shadow-lg transition sm:px-6 sm:py-3 sm:text-sm ${
             reporting
               ? "bg-red-500 text-white hover:bg-red-600"
               : "bg-blue-600 text-white hover:bg-blue-700"
@@ -1316,5 +1349,43 @@ export default function App() {
         />
       )}
     </div>
+  );
+
+  return (
+    <>
+      {/* ── Mobile preview toggle ── */}
+      <button
+        onClick={() => setMobilePreview((v) => !v)}
+        className="fixed right-4 top-4 z-[200] flex h-10 w-10 items-center justify-center rounded-full bg-white shadow-lg hover:bg-gray-50 transition"
+        title={mobilePreview ? "Exit mobile preview" : "Mobile preview"}
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-gray-700">
+          <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
+          <line x1="12" y1="18" x2="12" y2="18" />
+        </svg>
+      </button>
+
+      {mobilePreview ? (
+        <div className="flex h-screen w-screen items-center justify-center bg-gray-200">
+          <div className="relative" style={{ width: 390, height: 844 }}>
+            <div
+              className="h-full w-full overflow-hidden rounded-3xl border-4 border-gray-800 shadow-2xl"
+            >
+              <div className="h-full w-full overflow-hidden" style={{ position: "relative" }}>
+                {appContent}
+              </div>
+            </div>
+            <button
+              onClick={() => setMobilePreview(false)}
+              className="absolute -bottom-10 left-1/2 -translate-x-1/2 rounded-full bg-gray-800 px-4 py-1.5 text-xs font-semibold text-white shadow hover:bg-gray-700 transition"
+            >
+              Exit Mobile View
+            </button>
+          </div>
+        </div>
+      ) : (
+        appContent
+      )}
+    </>
   );
 }
