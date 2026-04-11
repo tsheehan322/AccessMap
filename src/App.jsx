@@ -67,28 +67,10 @@ function relativeTime(dateStr) {
 const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
 const BBOX_MOVE_THRESHOLD = 0.01;
 
-function buildOverpassQuery(bounds) {
-  const { _sw, _ne } = bounds;
-  const bbox = `${_sw.lat},${_sw.lng},${_ne.lat},${_ne.lng}`;
-  return `[out:json][timeout:15];(node["wheelchair"="yes"](${bbox});node["wheelchair"="limited"](${bbox}););out body;`;
-}
-
 function buildSubwayOverpassQuery(bounds) {
   const { _sw, _ne } = bounds;
   const bbox = `${_sw.lat},${_sw.lng},${_ne.lat},${_ne.lng}`;
   return `[out:json][timeout:15];(node["railway"="station"]["station"="subway"]["wheelchair"="no"](${bbox});node["railway"="station"]["station"="subway"]["wheelchair"="limited"](${bbox}););out body;`;
-}
-
-async function fetchAccessibilityNodes(bounds) {
-  const query = buildOverpassQuery(bounds);
-  const res = await fetch(OVERPASS_URL, {
-    method: "POST",
-    body: `data=${encodeURIComponent(query)}`,
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-  });
-  if (!res.ok) return [];
-  const json = await res.json();
-  return json.elements || [];
 }
 
 async function fetchInaccessibleSubways(bounds) {
@@ -173,18 +155,6 @@ async function uploadHazardPhoto(file) {
 }
 
 // ── Marker factories ──
-
-function createAccessibilityMarkerEl(wheelchair) {
-  const el = document.createElement("div");
-  el.style.width = "20px";
-  el.style.height = "20px";
-  el.style.borderRadius = "50%";
-  el.style.border = "2px solid white";
-  el.style.backgroundColor = wheelchair === "yes" ? "#0ea5e9" : "#facc15";
-  el.style.boxShadow = "0 1px 4px rgba(0,0,0,0.25)";
-  el.style.cursor = "pointer";
-  return el;
-}
 
 function createSubwayMarkerEl() {
   const el = document.createElement("div");
@@ -563,7 +533,6 @@ function MapLegend() {
             Map Key
           </h3>
           <div className="space-y-2">
-            <LegendItem color="#0ea5e9" label="Wheelchair Accessible (OSM)" />
             <LegendItem color="#facc15" label="Inaccessible Subway Station" border />
             <LegendItem color="#FF9999" label="Minor Hazard (Severity 1)" />
             <LegendItem color="#FF4444" label="Moderate Hazard (Severity 2)" />
@@ -801,10 +770,8 @@ export default function App() {
   const mapContainer = useRef(null);
   const mapRef = useRef(null);
   const markersRef = useRef([]);
-  const osmMarkersRef = useRef([]);
   const subwayMarkersRef = useRef([]);
   const waypointMarkersRef = useRef([]);
-  const lastOsmBboxRef = useRef(null);
   const lastSubwayBboxRef = useRef(null);
 
   // Onboarding
@@ -819,9 +786,7 @@ export default function App() {
   const [reporting, setReporting] = useState(false);
   const [reportLngLat, setReportLngLat] = useState(null);
   const [reports, setReports] = useState([]);
-  const [osmNodes, setOsmNodes] = useState([]);
   const [subwayStations, setSubwayStations] = useState([]);
-  const [osmLoading, setOsmLoading] = useState(false);
 
   // Route planning
   const [routePanelOpen, setRoutePanelOpen] = useState(false);
@@ -1080,39 +1045,6 @@ export default function App() {
     canvas.style.cursor = reporting || routeClickMode ? "crosshair" : "";
   }, [reporting, routeClickMode]);
 
-  // ── Overpass accessibility data with bbox caching ──
-
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
-    let aborted = false;
-
-    async function onMoveEnd() {
-      const bounds = map.getBounds();
-      if (!bboxMovedEnough(lastOsmBboxRef.current, bounds)) return;
-      lastOsmBboxRef.current = bounds;
-      setOsmLoading(true);
-      const nodes = await fetchAccessibilityNodes(bounds);
-      if (!aborted) {
-        setOsmNodes(nodes);
-        setOsmLoading(false);
-      }
-    }
-
-    map.on("moveend", onMoveEnd);
-    if (map.loaded()) {
-      onMoveEnd();
-    } else {
-      map.once("load", onMoveEnd);
-    }
-
-    return () => {
-      aborted = true;
-      map.off("moveend", onMoveEnd);
-    };
-  }, []);
-
   // ── Fetch inaccessible subway stations on map move ──
 
   useEffect(() => {
@@ -1141,41 +1073,6 @@ export default function App() {
       map.off("moveend", onMoveEnd);
     };
   }, []);
-
-  // ── Sync OSM markers ──
-
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
-    osmMarkersRef.current.forEach((m) => m.remove());
-    osmMarkersRef.current = [];
-
-    osmNodes.forEach((node) => {
-      const el = createAccessibilityMarkerEl(node.tags?.wheelchair);
-      const name = node.tags?.name || "Accessible location";
-      const type =
-        node.tags?.amenity || node.tags?.shop || node.tags?.tourism || "";
-      const wheelchair = node.tags?.wheelchair;
-
-      const popup = new mapboxgl.Popup({ offset: 14 }).setHTML(
-        `<div style="font-family:system-ui;max-width:200px">
-          <strong style="font-size:14px">\u267F ${name}</strong>
-          ${type ? `<p style="margin:4px 0 0;font-size:13px;color:#555;text-transform:capitalize">${type.replace(/_/g, " ")}</p>` : ""}
-          <p style="margin:4px 0 0;font-size:12px;color:${wheelchair === "yes" ? "#0ea5e9" : "#ca8a04"}">
-            Wheelchair: ${wheelchair}
-          </p>
-        </div>`
-      );
-
-      const marker = new mapboxgl.Marker({ element: el })
-        .setLngLat([node.lon, node.lat])
-        .setPopup(popup)
-        .addTo(map);
-
-      osmMarkersRef.current.push(marker);
-    });
-  }, [osmNodes]);
 
   // ── Sync subway station markers ──
 
@@ -1260,15 +1157,8 @@ export default function App() {
       {/* ── Global location search ── */}
       <LocationSearchBar onFlyTo={handleFlyTo} />
 
-      {/* ── OSM loading indicator ── */}
-      {osmLoading && (
-        <div className="fixed bottom-4 left-4 z-30 rounded-full bg-white/90 px-4 py-1.5 text-xs font-medium text-gray-500 shadow">
-          Loading wheelchair data...
-        </div>
-      )}
-
       {/* ── Data dashboard button ── */}
-      {!dashboardOpen && !osmLoading && (
+      {!dashboardOpen && (
         <button
           onClick={() => setDashboardOpen(true)}
           className="fixed bottom-4 left-4 z-30 rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-700 shadow-lg hover:bg-gray-50 transition"
